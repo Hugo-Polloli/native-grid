@@ -1,0 +1,26 @@
+[package]
+name = "native-grid-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "native_grid"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+native-grid-core.workspace = true
+native-grid-scopf.workspace = true
+native-grid-mp.workspace = true
+native-grid-ots.workspace = true
+native-grid-pf = { workspace = true, optional = true, features = ["native-lu"] }
+
+[features]
+native-lu = ["dep:native-grid-pf"]
+native-hsl = ["native-grid-ots/native-hsl", "native-grid-scopf/native-hsl", "native-grid-core/native-hsl", "native-grid-pf?/native-hsl"]
+
+[[example]]
+name = "security"
+required-features = ["native-lu", "native-hsl"]

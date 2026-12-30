@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/native-grid-core",
+    "crates/native-grid-scopf",
+    "crates/native-grid-mp",
+    "crates/native-grid-ots",
+    "crates/native-grid-pf",
+    "crates/native-grid-ffi",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+authors = ["Hugo Polloli"]
+repository = "https://github.com/Hugo-Polloli/native-grid"
+
+[workspace.dependencies]
+native-grid-core = { path = "crates/native-grid-core" }
+native-grid-scopf = { path = "crates/native-grid-scopf" }
+native-grid-mp = { path = "crates/native-grid-mp" }
+native-grid-ots = { path = "crates/native-grid-ots" }
+native-grid-pf = { path = "crates/native-grid-pf" }
+native-lu = { git = "https://github.com/Hugo-Polloli/native-lu.git", tag = "v1.3.0" }
+native-hsl = { git = "https://github.com/Hugo-Polloli/native-hsl.git", tag = "v1.1.0" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "unwind"

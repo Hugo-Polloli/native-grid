@@ -1,0 +1,16 @@
+[package]
+name = "native-grid-pf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+native-grid-core = { workspace = true, optional = true }
+native-lu = { workspace = true, optional = true }
+native-hsl = { workspace = true, optional = true }
+
+[features]
+native-lu = ["dep:native-grid-core", "dep:native-lu"]
+native-hsl = ["native-lu", "dep:native-hsl"]

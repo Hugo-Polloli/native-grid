@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "native-grid"
+version = "1.0.0"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
+description = "Power-grid optimization in Rust with AC-OPF, N-1 screening, coupled SCOPF, storage, switching sensitivities and optional AC power flow"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/Hugo-Polloli/native-grid"
+Repository = "https://github.com/Hugo-Polloli/native-grid"
+
+[project.scripts]
+native-grid = "native_grid.__main__:main"
+
+[project.optional-dependencies]
+iidm = ["pypowsybl>=1.18,<2"]
+iidm-conflicts = ["pypowsybl>=1.18,<2", "highspy==1.16.1"]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]

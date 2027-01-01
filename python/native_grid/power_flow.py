@@ -255,12 +255,14 @@ class PowerFlow:
         buses = _indices(list(sources), self.n)
         return buses, _complex(list(sources.values()), len(buses))
 
-    def impedance_sweep(self, sources, orders, buses, *, series_capacitors=()):
+    def impedance_sweep(self, sources, orders, buses, *, series_capacitors=(), return_error=True):
         """Return Zkk and backward errors indexed by harmonic order and bus.
 
         sources maps each source bus to a positive-sequence series impedance.
         Use series_capacitors for branches with capacitive series reactance.
         Other negative series legs model transformer equivalents.
+        Set return_error=False to return only Zkk. This enables selected
+        inversion on broad sweeps when the native-hsl feature is available.
         """
         sb, sz = self._sources(sources)
         ix = _indices(buses, self.n)
@@ -269,12 +271,12 @@ class PowerFlow:
         if h.ndim != 1 or not h.size:
             raise ValueError("expected one or more harmonic orders")
         z = np.empty((len(h), len(ix)), dtype=np.complex128)
-        error = np.empty(z.shape)
+        error = np.empty(z.shape) if return_error else None
         _check(self._lib.ng_pf_impedance(self._network.ptr, len(sb), sb, sz.ctypes.data, len(h), h,
                                          len(ix), ix, 0 if caps is None else len(caps),
                                          None if caps is None else caps.ctypes.data,
-                                         z.ctypes.data, error.ctypes.data))
-        return z, error
+                                         z.ctypes.data, None if error is None else error.ctypes.data))
+        return (z, error) if return_error else z
 
     def three_phase_fault(self, sources, initial, bus, fault_z=0j):
         """Return the balanced fault current and all post-fault bus voltages."""

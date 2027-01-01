@@ -170,6 +170,14 @@ def test_all_bus_driving_point_and_faults_match_lu(case_name):
     z_fast = pf.driving_point_impedances(sources)
     z_lu, berr = pf.impedance_sweep(sources, [1.0], list(range(n)))
     assert np.max(berr) < 1e-12
+    if n <= 300:
+        # Non-monotone frequencies and bus indices, including repetitions.
+        probes = [n - 1, *range(n), 0]
+        orders = [3., 1., 5., 3.]
+        z_checked, errors = pf.impedance_sweep(sources, orders, probes)
+        values = pf.impedance_sweep(sources, orders, probes, return_error=False)
+        np.testing.assert_allclose(values, z_checked, rtol=2e-11, atol=1e-13)
+        assert np.max(errors) < 1e-12
     rel = np.max(np.abs(z_fast - z_lu[0]) / np.abs(z_lu[0]))
     assert rel < 1e-12, f"{case_name}: max relative error {rel:e}"
 

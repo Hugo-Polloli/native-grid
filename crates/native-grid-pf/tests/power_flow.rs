@@ -563,6 +563,19 @@ fn driving_point_and_all_bus_faults_match_lu_across_symmetric_woodbury_and_fallb
         b.shift = -0.25;
     }
     let fallback_net = Network::new(shunts.clone(), many_ps).unwrap();
+    // Exercise cached symbolic reuse and direct LU fallback with repeated
+    // bus requests, repeated frequencies, phase shifters and a capacitor.
+    let probes = all_buses.repeat(3);
+    for network in [&sym_net, &ps_net, &fallback_net] {
+        let orders = [3.0, 1.0, 5.0, 3.0];
+        let values = network.impedance_values_with_caps(&sources, &orders, &probes, &[cap_idx]).unwrap();
+        let checked = network.impedance_sweep_with_caps(&sources, &orders, &probes, &[cap_idx]).unwrap();
+        assert_eq!(values.len(), checked.len());
+        for (z, reference) in values.iter().zip(checked) {
+            assert!((*z - reference.value).norm() < 1e-11 * reference.value.norm());
+            assert!(reference.backward_error < 1e-12);
+        }
+    }
     let diag_fb = fallback_net.driving_point_impedances(&sources, 1.0).unwrap();
     let sweep_fb = fallback_net
         .impedance_sweep(&sources, &[1.0], &all_buses)

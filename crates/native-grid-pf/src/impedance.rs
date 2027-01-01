@@ -115,9 +115,25 @@ impl Network {
         buses: &[usize],
         series_capacitors: &[usize],
     ) -> Result<Vec<Impedance>, Error> {
-        if orders.is_empty() || buses.is_empty() || buses.iter().any(|&i| i >= self.buses()) {
-            return Err(Error::Invalid("invalid impedance sweep"));
-        }
+        let mut out = Vec::new();
+        self.sweep(sources, orders, buses, series_capacitors, Some(&mut out))?;
+        Ok(out)
+    }
+
+    /// Driving-point values in frequency-major, then requested bus order.
+    /// Unlike `impedance_sweep_with_caps`, this does not request full-column
+    /// residuals. Broad sweeps can therefore use guarded selected inversion.
+    pub fn impedance_values_with_caps(
+        &self,
+        sources: &[Source],
+        orders: &[f64],
+        buses: &[usize],
+        series_capacitors: &[usize],
+    ) -> Result<Vec<C>, Error> {
+        self.sweep(sources, orders, buses, series_capacitors, None)
+    }
+
+    fn capacitor_mask(&self, series_capacitors: &[usize]) -> Result<Vec<bool>, Error> {
         let mut caps = vec![false; self.branches.len()];
         for &k in series_capacitors {
             if k >= caps.len() || self.branches[k].x >= 0. {
@@ -127,36 +143,74 @@ impl Network {
             }
             caps[k] = true;
         }
+        Ok(caps)
+    }
+
+    fn sweep(
+        &self,
+        sources: &[Source],
+        orders: &[f64],
+        buses: &[usize],
+        series_capacitors: &[usize],
+        mut checked: Option<&mut Vec<Impedance>>,
+    ) -> Result<Vec<C>, Error> {
+        if orders.is_empty() || buses.is_empty() || buses.iter().any(|&i| i >= self.buses()) {
+            return Err(Error::Invalid("invalid impedance sweep"));
+        }
+        let caps = self.capacitor_mask(series_capacitors)?;
+        let n = self.buses();
         let mut a = self.base.clone();
-        let mut lu = ComplexLuSolver::new(options());
-        let mut rhs = vec![C::ZERO; self.buses()];
-        let mut col = rhs.clone();
+        let mut lu: Option<ComplexLuSolver> = None;
+        #[cfg(feature = "native-hsl")]
+        let mut hsl = None;
+        let mut rhs = Vec::new();
+        let mut col = Vec::new();
         let mut out = Vec::new();
-        for (k, &order) in orders.iter().enumerate() {
+        for &order in orders {
             self.admittance_at(sources, order, &caps, &mut a)?;
-            if k == 0 {
-                lu.analyze(&a)?;
-                lu.factor(&a)?;
-            } else {
-                if lu.refactor_values(&a.values).is_err() {
-                    // A change of frequency can invalidate the original pivots.
-                    lu = ComplexLuSolver::analyze_and_factor(&a, options())?;
+            #[cfg(feature = "native-hsl")]
+            if checked.is_none() && buses.len() >= 32 {
+                if let Some(diag) = solve_diagonal_hsl(&a, &mut hsl) {
+                    out.extend(buses.iter().map(|&i| diag[i]));
+                    continue;
                 }
             }
-            for &bus in buses {
-                rhs[bus] = C::ONE;
-                lu.solve_into(&rhs, &mut col)?;
-                let error = a.backward_error(&col, &rhs);
-                if !error.is_finite() || !col.iter().all(|z| z.is_finite()) {
-                    return Err(Error::NonFinite);
+            // A change of frequency can invalidate the original pivots.
+            // Reanalyze on failure, including when HSL handled earlier orders.
+            if !lu
+                .as_mut()
+                .is_some_and(|s| s.refactor_values(&a.values).is_ok())
+            {
+                lu = Some(ComplexLuSolver::analyze_and_factor(&a, options())?);
+            }
+            let solver = lu.as_mut().unwrap();
+            for batch in buses.chunks(8) {
+                rhs.resize(batch.len() * n, C::ZERO);
+                col.resize(rhs.len(), C::ZERO);
+                for (b, &bus) in rhs.chunks_exact_mut(n).zip(batch) {
+                    b[bus] = C::ONE;
                 }
-                out.push(Impedance {
-                    bus,
-                    order,
-                    value: col[bus],
-                    backward_error: error,
-                });
-                rhs[bus] = C::ZERO;
+                solver.solve_multi_rhs_into(&rhs, batch.len(), &mut col)?;
+                for ((x, b), &bus) in col.chunks_exact(n).zip(rhs.chunks_exact_mut(n)).zip(batch) {
+                    if !x.iter().all(|z| z.is_finite()) {
+                        return Err(Error::NonFinite);
+                    }
+                    if let Some(entries) = checked.as_mut() {
+                        let error = a.backward_error(x, b);
+                        if !error.is_finite() {
+                            return Err(Error::NonFinite);
+                        }
+                        entries.push(Impedance {
+                            bus,
+                            order,
+                            value: x[bus],
+                            backward_error: error,
+                        });
+                    } else {
+                        out.push(x[bus]);
+                    }
+                    b[bus] = C::ZERO;
+                }
             }
         }
         Ok(out)
@@ -235,15 +289,7 @@ impl Network {
         order: f64,
         series_capacitors: &[usize],
     ) -> Result<Vec<C>, Error> {
-        let mut caps = vec![false; self.branches.len()];
-        for &k in series_capacitors {
-            if k >= caps.len() || self.branches[k].x >= 0. {
-                return Err(Error::Invalid(
-                    "a series capacitor needs negative reactance",
-                ));
-            }
-            caps[k] = true;
-        }
+        let caps = self.capacitor_mask(series_capacitors)?;
         let mut a = self.base.clone();
         self.admittance_at(sources, order, &caps, &mut a)?;
         solve_diagonal(&a)
@@ -286,7 +332,7 @@ impl Network {
 
 fn solve_diagonal(a: &ComplexCscMatrix) -> Result<Vec<C>, Error> {
     #[cfg(feature = "native-hsl")]
-    if let Some(diag) = solve_diagonal_hsl(a) {
+    if let Some(diag) = solve_diagonal_hsl(a, &mut None) {
         return Ok(diag);
     }
     solve_diagonal_lu(a)
@@ -312,7 +358,10 @@ fn solve_diagonal_lu(a: &ComplexCscMatrix) -> Result<Vec<C>, Error> {
 }
 
 #[cfg(feature = "native-hsl")]
-fn solve_diagonal_hsl(a: &ComplexCscMatrix) -> Option<Vec<C>> {
+fn solve_diagonal_hsl(
+    a: &ComplexCscMatrix,
+    cached: &mut Option<native_hsl::ComplexSolver>,
+) -> Option<Vec<C>> {
     use native_hsl::{
         Complex64 as HslC, ComplexCscMatrix as HslCsc, ComplexMatrixType, ComplexSolver,
         SolverOptions,
@@ -399,7 +448,11 @@ fn solve_diagonal_hsl(a: &ComplexCscMatrix) -> Option<Vec<C>> {
         num_threads: 1,
         ..SolverOptions::default()
     };
-    let mut solver = ComplexSolver::new(ComplexMatrixType::Symmetric, opts).ok()?;
+    // ComplexSolver::factor reuses symbolic analysis on matching CSC patterns.
+    if cached.is_none() {
+        *cached = Some(ComplexSolver::new(ComplexMatrixType::Symmetric, opts).ok()?);
+    }
+    let solver = cached.as_mut()?;
     solver.factor(&mat).ok()?;
     let z_sel = solver.selected_inv().ok()?;
     // Extract the diagonal and verify (Y_sym * Z_sym)_ii = 1 across every bus in O(nnz).

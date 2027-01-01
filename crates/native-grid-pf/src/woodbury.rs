@@ -23,6 +23,8 @@ const WOODBURY_MAX_STEPS: usize = 12;
 const WOODBURY_MAX_SWITCHES: usize = 8;
 const WOODBURY_PIVOT_TOL: f64 = 1e-12;
 const WOODBURY_MAX_CAP_DIM: usize = 4 + 2 * WOODBURY_MAX_SWITCHES;
+const ROW_UPDATE_CAP: usize = 4 + 64;
+const DIRECT_COLUMNS: usize = 24;
 const BROYDEN_MAX_HIST: usize = 8;
 const FAST_MAX_ANGLE_STEP: f64 = 0.5;
 const FAST_MAX_MAG_STEP: f64 = 0.25;
@@ -697,18 +699,18 @@ impl BroydenBuf {
     }
 }
 
-/// Tiny stack-allocated dense LU with partial pivoting for `m <= WOODBURY_MAX_CAP_DIM`.
-struct SmallLu {
+/// Tiny stack-allocated dense LU with partial pivoting for `m <= N`.
+struct SmallLu<const N: usize> {
     m: usize,
-    lu: [[f64; WOODBURY_MAX_CAP_DIM]; WOODBURY_MAX_CAP_DIM],
-    piv: [usize; WOODBURY_MAX_CAP_DIM],
+    lu: [[f64; N]; N],
+    piv: [usize; N],
 }
 
-impl SmallLu {
-    fn factor(m: usize, a: &[[f64; WOODBURY_MAX_CAP_DIM]; WOODBURY_MAX_CAP_DIM]) -> Option<Self> {
-        debug_assert!(m <= WOODBURY_MAX_CAP_DIM);
+impl<const N: usize> SmallLu<N> {
+    fn factor(m: usize, a: &[[f64; N]; N]) -> Option<Self> {
+        debug_assert!(m <= N);
         let mut lu = *a;
-        let mut piv = [0usize; WOODBURY_MAX_CAP_DIM];
+        let mut piv = [0usize; N];
         let mut max_abs = 0.0_f64;
         for row in &lu[..m] {
             for &val in &row[..m] {
@@ -755,7 +757,7 @@ impl SmallLu {
     }
 
     #[inline]
-    fn solve(&self, rhs: &[f64; WOODBURY_MAX_CAP_DIM]) -> Option<[f64; WOODBURY_MAX_CAP_DIM]> {
+    fn solve(&self, rhs: &[f64; N]) -> Option<[f64; N]> {
         let m = self.m;
         let mut x = *rhs;
         for k in 0..m {
@@ -873,6 +875,123 @@ impl Lu4 {
     }
 }
 
+/// Keep all magnitude derivatives in the base Jacobian, even for PV buses.
+/// Its PV rows still impose d|V| = b_q. Eliminating those rows before the
+/// existing J0 solve just subtracts C_i * b_q from the other equations.
+/// Thus A^-1 e_q = J0^-1 (e_q - C_i), and a switch replaces only one row.
+/// Both J0 and the branch responses for zero PV RHS remain unchanged.
+struct SwitchPlan {
+    controllers: Vec<Controller>,
+    slot: Vec<usize>,
+    responses: Vec<f64>,
+}
+
+struct Controller {
+    // e_q - C_i for a clamp, e_q for a release (original row coordinates).
+    lift: Vec<(usize, f64)>,
+    // dQ_i - e_q^T for a clamp, its negative for a release (permuted columns).
+    change: Vec<(usize, f64)>,
+}
+
+impl SwitchPlan {
+    fn new(
+        grid: &Network,
+        input: &[Bus],
+        base: &BaseFactors,
+        a: &mut CscMatrix,
+        cuts: usize,
+    ) -> Option<Self> {
+        let mut slot = vec![FIXED; grid.buses()];
+        let mut controllers = Vec::new();
+        let mut by_row = vec![FIXED; base.size];
+        let mut pv = vec![false; base.size];
+        for (i, b) in input.iter().enumerate() {
+            if b.kind != BusType::Pv {
+                continue;
+            }
+            let q = base.index[i][1];
+            pv[q] = base.base_bus[i].kind == BusType::Pv;
+            if b.q_min == b.q_max || (!b.q_min.is_finite() && !b.q_max.is_finite()) {
+                continue;
+            }
+            slot[i] = controllers.len();
+            by_row[q] = controllers.len();
+            controllers.push(Controller {
+                lift: vec![(q, 1.0)],
+                change: Vec::new(),
+            });
+        }
+        if controllers.is_empty() {
+            return None;
+        }
+        // Capture every controller row including couplings between PV neighbours.
+        let all_pq = vec![BusType::Pq; grid.buses()];
+        assemble_csc_outage(grid, &base.index, &all_pq, None, &base.v0, &base.s0, a);
+        for col in 0..base.size {
+            let pc = base.pruned.qinv[col];
+            for k in a.col_ptr[col]..a.col_ptr[col + 1] {
+                let row = a.row_idx[k];
+                let val = a.values[k];
+                if by_row[row] != FIXED {
+                    let d = if col == row { val - 1.0 } else { val };
+                    controllers[by_row[row]]
+                        .change
+                        .push((pc, if pv[row] { d } else { -d }));
+                }
+                if pv[col] && by_row[col] != FIXED && !pv[row] {
+                    controllers[by_row[col]].lift.push((row, -val));
+                }
+            }
+        }
+        let mut plan = Self {
+            controllers,
+            slot,
+            responses: Vec::new(),
+        };
+        // For short screens or very large grids solve just the requested
+        // columns per worker. Bound shared dense storage at 64 MiB.
+        let count = plan.controllers.len();
+        if cuts >= 16 && cuts >= count.div_ceil(4) && count <= (8 << 20) / base.size {
+            let mut work = vec![[0.0; 4]; base.size];
+            let mut responses = vec![0.0; count * base.size];
+            plan.solve_columns(&base.pruned, 0..count, &mut work, &mut responses);
+            plan.responses = responses;
+        }
+        Some(plan)
+    }
+
+    fn column<'a>(&'a self, local: &'a [f64], size: usize, j: usize, id: usize) -> &'a [f64] {
+        let (values, idx) = if self.responses.is_empty() {
+            (local, j)
+        } else {
+            (self.responses.as_slice(), id)
+        };
+        &values[idx * size..(idx + 1) * size]
+    }
+
+    fn solve_columns(
+        &self,
+        factors: &PrunedFactors,
+        mut ids: impl Iterator<Item = usize>,
+        work: &mut [[f64; 4]],
+        out: &mut [f64],
+    ) {
+        for dst in out.chunks_mut(4 * factors.n) {
+            let mut cols: [&[(usize, f64)]; 4] = [&[]; 4];
+            let count = dst.len() / factors.n;
+            for col in &mut cols[..count] {
+                *col = &self.controllers[ids.next().unwrap()].lift;
+            }
+            factors.solve_multi4_sparse_perm(&cols[..count], work);
+            for (j, chunk) in dst.chunks_exact_mut(factors.n).enumerate() {
+                for (v, w) in chunk.iter_mut().zip(work.iter()) {
+                    *v = w[j];
+                }
+            }
+        }
+    }
+}
+
 /// Shared intact base-case factorization and state built once per `screen_into` call.
 pub(crate) struct BaseFactors {
     pub(crate) base_bus: Vec<Bus>,
@@ -886,6 +1005,7 @@ pub(crate) struct BaseFactors {
     pub(crate) pruned: PrunedFactors,
     pub(crate) gp_template: GpFactors,
     pub(crate) y_base_perm: Vec<f64>,
+    switches: Option<SwitchPlan>,
 }
 
 /// Validate `input`, `base`, and `opts` identically to `PowerFlow::solve_once`.
@@ -927,7 +1047,13 @@ pub(crate) fn validate_screen_inputs(
 }
 
 impl BaseFactors {
-    pub(crate) fn new(grid: &Network, input: &[Bus], base: &[C], opts: Options) -> Option<Self> {
+    pub(crate) fn new(
+        grid: &Network,
+        input: &[Bus],
+        base: &[C],
+        opts: Options,
+        cuts: usize,
+    ) -> Option<Self> {
         let n = grid.buses();
         let mut base_bus = input.to_vec();
         let mut v0 = base.to_vec();
@@ -994,7 +1120,8 @@ impl BaseFactors {
             return None;
         }
 
-        Some(Self {
+        let mut factors = Self {
+            switches: None,
             base_bus,
             base_limited,
             v0,
@@ -1006,7 +1133,11 @@ impl BaseFactors {
             pruned,
             gp_template,
             y_base_perm,
-        })
+        };
+        if opts.reactive_limits {
+            factors.switches = SwitchPlan::new(grid, input, &factors, &mut a, cuts);
+        }
+        Some(factors)
     }
 }
 
@@ -1016,6 +1147,8 @@ pub(crate) struct BranchUpdate {
     pub(crate) rows: [usize; 4],
     pub(crate) d: [[f64; 4]; 4],
     pub(crate) g: [f64; 4],
+    local: [usize; 4],
+    full_d: [[f64; 4]; 4],
     pub(crate) s_k_f: C,
     pub(crate) s_k_t: C,
 }
@@ -1086,6 +1219,8 @@ impl BranchUpdate {
             rows,
             d,
             g,
+            local,
+            full_d,
             s_k_f,
             s_k_t,
         }
@@ -1605,21 +1740,14 @@ impl WoodburyWorkspace {
                         self.delta_release.push(i);
                     }
                 }
-                if self.delta_clamp.len() + self.delta_release.len() <= WOODBURY_MAX_SWITCHES {
+                if self.delta_clamp.len() + self.delta_release.len() + upd.r <= ROW_UPDATE_CAP {
                     if !have_w_perm && upd.r > 0 {
                         base.pruned
                             .solve_multi4_unit_perm(&upd.rows, upd.r, &mut self.w_perm);
                         have_w_perm = true;
                     }
                     if let Some((e, m)) = self.try_round_extended_woodbury_base(
-                        grid,
-                        base,
-                        outage,
-                        &upd,
-                        opts,
-                        &mut steps,
-                        mismatch,
-                        merit,
+                        grid, base, outage, &upd, opts, &mut steps, mismatch, merit,
                     )? {
                         mismatch = e;
                         merit = m;
@@ -1706,8 +1834,7 @@ impl WoodburyWorkspace {
         base: &BaseFactors,
         outage: usize,
         v_ref: &[C],
-        s_ref_from_base: Option<(&[C], C, C)>,
-        s_ref_outage: Option<&[C]>,
+        s_ref_outage: &[C],
     ) -> (
         [usize; WOODBURY_MAX_SWITCHES],
         [usize; WOODBURY_MAX_SWITCHES],
@@ -1740,18 +1867,7 @@ impl WoodburyWorkspace {
             let qi = base.index[i][1];
             q_clamp_perm[idx_c] = base.pruned.qinv[qi];
 
-            let s_k_i = if let Some(s_out) = s_ref_outage {
-                s_out[i]
-            } else {
-                let (s0, s_k_f, s_k_t) = s_ref_from_base.unwrap();
-                let mut val = s0[i];
-                if i == f_out {
-                    val -= s_k_f;
-                } else if i == t_out {
-                    val -= s_k_t;
-                }
-                val
-            };
+            let s_k_i = s_ref_outage[i];
 
             let ucol = &mut self.u_cols[idx_c];
             ucol.clear();
@@ -1845,7 +1961,7 @@ impl WoodburyWorkspace {
         let v_ref = std::mem::take(&mut self.gp_ref_v);
         let s_ref = std::mem::take(&mut self.gp_ref_s);
         let (q_clamp_perm, q_rel_perm) =
-            self.build_q_switch_vectors(grid, base, outage, &v_ref, None, Some(&s_ref));
+            self.build_q_switch_vectors(grid, base, outage, &v_ref, &s_ref);
         self.gp_ref_v = v_ref;
         self.gp_ref_s = s_ref;
 
@@ -2010,8 +2126,7 @@ impl WoodburyWorkspace {
         Ok(Some((mismatch, merit)))
     }
 
-    /// Solve a Q-limit round with `s_c + s_r <= WOODBURY_MAX_SWITCHES` using a low-rank
-    /// Woodbury + bordered extension of the shared `J_0` factors (zero sparse refactorization).
+    /// Use one row per Q-limit switch and up to four rows per outage.
     #[allow(clippy::too_many_arguments)]
     fn try_round_extended_woodbury_base(
         &mut self,
@@ -2024,161 +2139,142 @@ impl WoodburyWorkspace {
         mut mismatch: f64,
         mut merit: f64,
     ) -> Result<Option<(f64, f64)>, Error> {
-        let r_b = upd.r;
-        let s_c = self.delta_clamp.len();
-        let s_r = self.delta_release.len();
-        let m_tot = r_b + 2 * s_c + s_r;
-        if m_tot == 0 || m_tot > WOODBURY_MAX_CAP_DIM {
+        let r = upd.r;
+        let n_switch = self.delta_clamp.len() + self.delta_release.len();
+        let rank = r + n_switch;
+        let Some(plan) = &base.switches else {
+            return Ok(None);
+        };
+        if rank == 0 || rank > ROW_UPDATE_CAP {
             return Ok(None);
         }
-
+        let mut ids = [0; ROW_UPDATE_CAP];
+        for (slot, &i) in ids
+            .iter_mut()
+            .zip(self.delta_clamp.iter().chain(&self.delta_release))
+        {
+            *slot = plan.slot[i];
+            if *slot == FIXED {
+                return Ok(None);
+            }
+        }
+        let ids = &ids[..n_switch];
         let size = base.size;
-        let (q_clamp_perm, q_rel_perm) = self.build_q_switch_vectors(
-            grid,
-            base,
-            outage,
-            &base.v0,
-            Some((&base.s0, upd.s_k_f, upd.s_k_t)),
-            None,
-        );
-
-        let n_extra = s_c + s_r;
-        self.extra_w_perm.resize(n_extra * size, 0.0);
-        if n_extra > 0 {
+        if plan.responses.is_empty() {
+            self.extra_w_perm.resize(size * n_switch, 0.0);
             self.extra_w_scratch.resize(size, [0.0; 4]);
-            let mut offset = 0;
-            while offset < n_extra {
-                let take = (n_extra - offset).min(4);
-                let mut refs: [&[(usize, f64)]; 4] = [&[]; 4];
-                for t in 0..take {
-                    refs[t] = &self.u_cols[offset + t];
-                }
-                base.pruned
-                    .solve_multi4_sparse_perm(&refs[..take], &mut self.extra_w_scratch);
-                for t in 0..take {
-                    let dst = &mut self.extra_w_perm[(offset + t) * size..(offset + t + 1) * size];
-                    for m in 0..size {
-                        dst[m] = self.extra_w_scratch[m][t];
-                    }
-                }
-                offset += take;
-            }
+            plan.solve_columns(
+                &base.pruned,
+                ids.iter().copied(),
+                &mut self.extra_w_scratch,
+                &mut self.extra_w_perm,
+            );
         }
-
-        let mut qrows_b = [0usize; 4];
-        for a in 0..r_b {
-            qrows_b[a] = base.pruned.qinv[upd.rows[a]];
+        // Build V in J_k = A + E V. Include all four branch columns, even
+        // those fixed in the intact base. A released endpoint has an identity
+        // row, so suppress its branch term. A newly clamped endpoint needs it.
+        while self.v_rows.len() < rank {
+            self.v_rows.push(Vec::new());
         }
-
-        let col_entry = |col: usize, perm_row: usize| -> f64 {
-            if col < r_b {
-                self.w_perm[perm_row][col]
-            } else if col < r_b + s_c {
-                self.extra_w_perm[(col - r_b) * size + perm_row]
-            } else if col < r_b + 2 * s_c {
-                if perm_row == q_clamp_perm[col - r_b - s_c] {
-                    1.0
-                } else {
-                    0.0
+        let b = grid.branches[outage];
+        let endpoints = [b.from, b.to];
+        for row in &mut self.v_rows[..rank] {
+            row.clear();
+        }
+        let mut append_branch = |row: usize, local: usize| {
+            for j in 0..4 {
+                let col = base.index[endpoints[j / 2]][j % 2];
+                if col != FIXED {
+                    self.v_rows[row].push((base.pruned.qinv[col], upd.full_d[local][j]));
                 }
-            } else {
-                self.extra_w_perm[(s_c + col - r_b - 2 * s_c) * size + perm_row]
             }
         };
-
-        let mut cap = [[0.0; WOODBURY_MAX_CAP_DIM]; WOODBURY_MAX_CAP_DIM];
-        for col in 0..m_tot {
-            let mut e_w = [0.0; 4];
-            for m in 0..r_b {
-                e_w[m] = col_entry(col, qrows_b[m]);
-            }
-            for a in 0..r_b {
-                let mut sum = if a == col { 1.0 } else { 0.0 };
-                for m in 0..r_b {
-                    sum += upd.d[a][m] * e_w[m];
-                }
-                cap[a][col] = sum;
-            }
-            for a in 0..s_c {
-                let row = r_b + a;
-                cap[row][col] = (if row == col { 1.0 } else { 0.0 }) + col_entry(col, q_clamp_perm[a]);
-            }
-            for a in 0..s_c {
-                let row = r_b + s_c + a;
-                let mut dot = if row == col { 1.0 } else { 0.0 };
-                for &(pr, val) in &self.v_rows[a] {
-                    dot += val * col_entry(col, pr);
-                }
-                cap[row][col] = dot;
-            }
-            for a in 0..s_r {
-                let row = r_b + 2 * s_c + a;
-                cap[row][col] = col_entry(col, q_rel_perm[a]);
+        for a in 0..r {
+            let k = upd.local[a];
+            if k % 2 == 0 || self.kind[endpoints[k / 2]] == BusType::Pq {
+                append_branch(a, k);
             }
         }
-
-        let Some(lu) = SmallLu::factor(m_tot, &cap) else {
+        for (j, &i) in self.delta_clamp.iter().enumerate() {
+            if i == b.from {
+                append_branch(r + j, 1);
+            }
+            if i == b.to {
+                append_branch(r + j, 3);
+            }
+        }
+        for (j, &id) in ids.iter().enumerate() {
+            self.v_rows[r + j].extend_from_slice(&plan.controllers[id].change);
+        }
+        let mut cap = [[0.0; ROW_UPDATE_CAP]; ROW_UPDATE_CAP];
+        for (a, row) in self.v_rows[..rank].iter().enumerate() {
+            cap[a][a] = 1.0;
+            for &(p, v) in row {
+                for j in 0..r {
+                    cap[a][j] += v * self.w_perm[p][j];
+                }
+            }
+            for j in 0..n_switch {
+                let w = plan.column(&self.extra_w_perm, size, j, ids[j]);
+                for &(p, v) in row {
+                    cap[a][r + j] += v * w[p];
+                }
+            }
+        }
+        let Some(lu) = SmallLu::factor(rank, &cap) else {
             return Ok(None);
         };
-
         self.broyden.reset();
         let wb_limit = (*steps + WOODBURY_MAX_STEPS).min(opts.max_steps);
         while mismatch > opts.tolerance && *steps < wb_limit {
-            base.pruned.solve_single_perm(&self.rhs, &mut self.y_perm);
-            let mut rhs_c = [0.0; WOODBURY_MAX_CAP_DIM];
-            for a in 0..r_b {
-                let mut sum = 0.0;
-                for m in 0..r_b {
-                    sum += upd.d[a][m] * self.y_perm[qrows_b[m]];
+            // Eliminate the PV entries of the RHS, using dx as scratch.
+            self.dx.copy_from_slice(&self.rhs);
+            for &id in &ids[..self.delta_clamp.len()] {
+                let lift = &plan.controllers[id].lift;
+                let bq = self.rhs[lift[0].0];
+                for &(p, v) in &lift[1..] {
+                    self.dx[p] += bq * v;
                 }
-                rhs_c[a] = sum;
             }
-            for a in 0..s_c {
-                rhs_c[r_b + a] = self.y_perm[q_clamp_perm[a]];
-            }
-            for a in 0..s_c {
-                let mut dot = 0.0;
-                for &(pr, val) in &self.v_rows[a] {
-                    dot += val * self.y_perm[pr];
+            base.pruned.solve_single_perm(&self.dx, &mut self.y_perm);
+            let mut projected = [0.0; ROW_UPDATE_CAP];
+            for (dst, row) in projected.iter_mut().zip(&self.v_rows[..rank]) {
+                for &(p, v) in row {
+                    *dst += v * self.y_perm[p];
                 }
-                rhs_c[r_b + s_c + a] = dot;
             }
-            for a in 0..s_r {
-                rhs_c[r_b + 2 * s_c + a] = self.y_perm[q_rel_perm[a]];
-            }
-
-            let Some(c_vec) = lu.solve(&rhs_c) else {
+            let Some(c) = lu.solve(&projected) else {
                 break;
             };
-
-            if r_b > 0 {
-                for m in 0..size {
-                    let w = self.w_perm[m];
-                    let mut delta = 0.0;
-                    for a in 0..r_b {
-                        delta += w[a] * c_vec[a];
+            if n_switch <= DIRECT_COLUMNS {
+                // For short corrections, stream cached columns directly.
+                for j in 0..n_switch {
+                    let coeff = c[r + j];
+                    let w = plan.column(&self.extra_w_perm, size, j, ids[j]);
+                    for (y, w) in self.y_perm.iter_mut().zip(w) {
+                        *y -= coeff * w;
                     }
-                    self.y_perm[m] -= delta;
                 }
-            }
-            for a in 0..s_c {
-                let ca = c_vec[r_b + a];
-                let col_slice = &self.extra_w_perm[a * size..(a + 1) * size];
-                for m in 0..size {
-                    self.y_perm[m] -= col_slice[m] * ca;
+            } else {
+                // A second sparse solve avoids scanning O(n * switches) values.
+                for j in 0..r {
+                    self.dx[upd.rows[j]] -= c[j];
                 }
-            }
-            for a in 0..s_c {
-                self.y_perm[q_clamp_perm[a]] -= c_vec[r_b + s_c + a];
-            }
-            for a in 0..s_r {
-                let ca = c_vec[r_b + 2 * s_c + a];
-                let col_slice = &self.extra_w_perm[(s_c + a) * size..(s_c + a + 1) * size];
-                for m in 0..size {
-                    self.y_perm[m] -= col_slice[m] * ca;
+                for (j, &id) in ids.iter().enumerate() {
+                    for &(p, v) in &plan.controllers[id].lift {
+                        self.dx[p] -= c[r + j] * v;
+                    }
                 }
+                base.pruned.solve_single_perm(&self.dx, &mut self.y_perm);
             }
-            base.pruned.unpermute_into(&self.y_perm, &mut self.dx);
+            if n_switch <= DIRECT_COLUMNS && r > 0 {
+                apply_woodbury4_sub(
+                    size, r, &base.pruned.col_perm, &self.y_perm, &self.w_perm,
+                    [c[0], c[1], c[2], c[3]], &mut self.dx,
+                );
+            } else {
+                base.pruned.unpermute_into(&self.y_perm, &mut self.dx);
+            }
             self.broyden.apply_and_update(&mut self.dx);
 
             if !fast_step_within_trust(&base.index, &self.kind, &self.dx)
@@ -2764,7 +2860,7 @@ mod tests {
                 reactive_limits,
                 ..Options::default()
             };
-            let bf = BaseFactors::new(&grid, &buses, &base_sol.voltage, opts).unwrap();
+            let bf = BaseFactors::new(&grid, &buses, &base_sol.voltage, opts, 1).unwrap();
             let mut j0_csc = CscMatrix {
                 n_rows: bf.size,
                 n_cols: bf.size,
@@ -2923,6 +3019,70 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_clamps_use_one_row_each_with_and_without_cached_columns() {
+        // Removing a parallel supply circuit raises Q at every generator.
+        // Cover both cached corrections and the second triangular solve.
+        for count in [3, DIRECT_COLUMNS + 2] {
+            let line = |from, to| Branch {
+                from,
+                to,
+                r: 0.0,
+                x: 0.1,
+                charging: 0.,
+                tap: 1.,
+                shift: 0.,
+            };
+            let mut lines = vec![line(0, 1), line(0, 1)];
+            lines.extend((2..count + 2).map(|i| line(1, i)));
+            let grid = Network::new(vec![C::ZERO; count + 2], lines).unwrap();
+            let pv = Bus {
+                kind: BusType::Pv,
+                p: 0.0,
+                q: 0.0,
+                vm: 1.,
+                q_min: -1.,
+                q_max: 1.,
+            };
+            let mut buses = vec![pv; count + 2];
+            buses[0].kind = BusType::Slack;
+            buses[1].kind = BusType::Pq;
+            buses[1].q = -0.15;
+            let opts = Options {
+                reactive_limits: true,
+                tolerance: 1e-11,
+                ..Options::default()
+            };
+            let mut pf = PowerFlow::new(&grid);
+            let base = pf.solve(&buses, None, None, opts).unwrap();
+            let cut = pf
+                .solve(&buses, Some(&base.voltage), Some(0), opts)
+                .unwrap();
+            for i in 2..count + 2 {
+                buses[i].q_max = (base.injection[i].im + cut.injection[i].im) * 0.5;
+            }
+            let exact = pf
+                .solve(&buses, Some(&base.voltage), Some(0), opts)
+                .unwrap();
+            assert!(exact.limited[2..].iter().all(|&s| s == 1));
+            for cuts in [1, 128] {
+                let bf = BaseFactors::new(&grid, &buses, &base.voltage, opts, cuts).unwrap();
+                assert_eq!(
+                    bf.switches.as_ref().unwrap().responses.is_empty(),
+                    cuts == 1
+                );
+                let mut ws = WoodburyWorkspace::new(grid.buses(), bf.size);
+                let fast = ws.solve_outage_ref(&grid, &buses, &bf, 0, opts).unwrap();
+                assert_eq!(fast.limited, exact.limited);
+                for (a, b) in fast.voltage.iter().zip(&exact.voltage) {
+                    assert!((*a - *b).norm() < 1e-10);
+                }
+                assert!(ws.stats.q_wb_rounds > 0);
+                assert_eq!(ws.stats.total_refactors, 0);
+            }
+        }
+    }
+
+    #[test]
     fn small_lu_and_lu4_handle_late_row_pivots_across_ranks() {
         // Astra P1 reproducer: late pivot at k=1 swaps rows 1 and 2 after column 0 multipliers.
         let mut a4 = [[0.0; 4]; 4];
@@ -3021,7 +3181,7 @@ mod tests {
         let base_sol = PowerFlow::new(&grid)
             .solve(&buses, None, None, Options::default())
             .unwrap();
-        let bf = BaseFactors::new(&grid, &buses, &base_sol.voltage, Options::default()).unwrap();
+        let bf = BaseFactors::new(&grid, &buses, &base_sol.voltage, Options::default(), 1).unwrap();
         let rows = [0, 1, 2.min(bf.size - 1), 3.min(bf.size - 1)];
         let r = bf.size.min(4);
         let mut w_perm = vec![[0.0; 4]; bf.size];

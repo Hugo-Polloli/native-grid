@@ -294,14 +294,22 @@ pub unsafe extern "C" fn ng_pf_impedance(
     guard(|| {
         let net = net.as_ref().ok_or(-1)?;
         let len = nh.checked_mul(nk).ok_or(-1)?;
-        let (value, error) = (write(value, len)?, write(error, len)?);
+        let value = write(value, len)?;
+        let sources = sources(ns, source_bus, source_z)?;
+        let orders = read(order, nh)?;
+        let buses = read(buses, nk)?;
+        let caps = if nc == 0 { &[] } else { read(capacitors, nc)? };
+        // A null error output explicitly requests only the driving-point values.
+        if error.is_null() {
+            let z = net
+                .impedance_values_with_caps(&sources, orders, buses, caps)
+                .map_err(|e| failure(e).code)?;
+            value.copy_from_slice(&z);
+            return Ok(());
+        }
+        let error = write(error, len)?;
         let entries = net
-            .impedance_sweep_with_caps(
-                &sources(ns, source_bus, source_z)?,
-                read(order, nh)?,
-                read(buses, nk)?,
-                if nc == 0 { &[] } else { read(capacitors, nc)? },
-            )
+            .impedance_sweep_with_caps(&sources, orders, buses, caps)
             .map_err(|e| failure(e).code)?;
         for (i, x) in entries.into_iter().enumerate() {
             value[i] = x.value;

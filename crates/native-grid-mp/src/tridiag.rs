@@ -2084,13 +2084,13 @@ impl PeriodFactor {
 // ============================================================================
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-unsafe fn gemm_acc_avx512(m: usize, n: usize, k: usize, alpha: f64, a: &[f64], b: &[f64], c: &mut [f64]) {
+unsafe fn gemm_acc_avx512(m: usize, n: usize, k: usize, first_col: usize, alpha: f64, a: &[f64], b: &[f64], c: &mut [f64]) {
     const KC: usize = 64;
     let mut pb_buf = [0.0f64; KC * 16];
     let mut p0 = 0usize;
     while p0 < k {
         let pk = (k - p0).min(KC);
-        let mut j = 0usize;
+        let mut j = first_col;
         while j + 16 <= n {
             for p in 0..pk {
                 let src = b.as_ptr().add((p0 + p) * n + j);
@@ -2204,13 +2204,13 @@ unsafe fn gemm_acc_avx512(m: usize, n: usize, k: usize, alpha: f64, a: &[f64], b
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn gemm_acc_avx2(m: usize, n: usize, k: usize, alpha: f64, a: &[f64], b: &[f64], c: &mut [f64]) {
+unsafe fn gemm_acc_avx2(m: usize, n: usize, k: usize, first_col: usize, alpha: f64, a: &[f64], b: &[f64], c: &mut [f64]) {
     const KC: usize = 64;
     let mut pb_buf = [0.0f64; KC * 8];
     let mut p0 = 0usize;
     while p0 < k {
         let pk = (k - p0).min(KC);
-        let mut j = 0usize;
+        let mut j = first_col;
         while j + 8 <= n {
             for p in 0..pk {
                 let src = b.as_ptr().add((p0 + p) * n + j);
@@ -2286,15 +2286,22 @@ unsafe fn gemm_acc_avx2(m: usize, n: usize, k: usize, alpha: f64, a: &[f64], b: 
 /// Runtime-dispatched L1-tiled AVX-512 / AVX2+FMA / scalar kernel.
 #[inline]
 fn gemm_acc(m: usize, n: usize, k: usize, alpha: f64, a: &[f64], b: &[f64], c: &mut [f64]) {
-    if m == 0 || n == 0 || k == 0 { return; }
+    gemm_acc_from(m, n, k, 0, alpha, a, b, c);
+}
+
+// Skip columns already eliminated in a triangular panel. The leading
+// dimension remains n for both B and C, so no trailing matrix is copied.
+#[inline]
+fn gemm_acc_from(m: usize, n: usize, k: usize, first_col: usize, alpha: f64, a: &[f64], b: &[f64], c: &mut [f64]) {
+    if m == 0 || first_col >= n || k == 0 { return; }
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("fma") {
-            unsafe { gemm_acc_avx512(m, n, k, alpha, a, b, c); }
+            unsafe { gemm_acc_avx512(m, n, k, first_col, alpha, a, b, c); }
             return;
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            unsafe { gemm_acc_avx2(m, n, k, alpha, a, b, c); }
+            unsafe { gemm_acc_avx2(m, n, k, first_col, alpha, a, b, c); }
             return;
         }
     }
@@ -2305,7 +2312,7 @@ fn gemm_acc(m: usize, n: usize, k: usize, alpha: f64, a: &[f64], b: &[f64], c: &
             let aip = alpha * a_row[p];
             if aip == 0.0 { continue; }
             let bp = &b[p * n..(p + 1) * n];
-            for j in 0..n { ci[j] = aip.mul_add(bp[j], ci[j]); }
+            for j in first_col..n { ci[j] = aip.mul_add(bp[j], ci[j]); }
         }
     }
 }
@@ -3076,8 +3083,11 @@ struct CrLevel {
     odds: Vec<CrOddBlock>,
 }
 
+mod packed;
+
 enum TemporalFactors {
     Empty,
+    Packed(Box<packed::PackedThomas>),
     Thomas {
         m: usize,
         blocks: usize,
@@ -3095,6 +3105,26 @@ enum TemporalFactors {
 }
 
 impl TemporalFactors {
+    /// Reuse the two Thomas workspaces on wide interfaces. Keep the existing
+    /// batched solves for energy borders and pivoted LU for indefinite steps.
+    fn refactor_spd(
+        &mut self, m: usize, diag: &[Vec<f64>], sub: &[Vec<f64>],
+        threads: usize, require_spd: bool, windows: usize,
+    ) -> Option<bool> {
+        if m >= 128 && windows == 0 && diag.len() >= 4 {
+            if !matches!(self, Self::Packed(_)) { *self = Self::Packed(Box::default()); }
+            let Self::Packed(f) = self else { unreachable!() };
+            if f.factor(m, diag, sub, threads) { return Some(true); }
+            // Recovery will retry with more regularization. It never uses
+            // an indefinite direction, so a pivoted factor would be wasted.
+            if require_spd { return Some(false); }
+            *self = Self::Empty;
+        }
+        let (f, sqd) = Self::factor(m, 0, diag, sub, threads)?;
+        *self = f;
+        Some(sqd)
+    }
+
     /// Factor symmetric block-tridiagonal matrix S with diagonal blocks `diag[0..M]`
     /// and sub-diagonal blocks `sub[0..M-1]` where `sub[k]` is row (k+1), col k.
     fn factor(
@@ -3282,6 +3312,7 @@ impl TemporalFactors {
     fn solve(&self, rhs: &mut [f64], n_threads: usize) {
         match self {
             TemporalFactors::Empty => {}
+            TemporalFactors::Packed(f) => f.solve(1, rhs),
             TemporalFactors::Thomas { m, blocks, facs, l_off } => {
                 let m = *m;
                 let nb = *blocks;
@@ -3420,6 +3451,7 @@ impl TemporalFactors {
         }
         match self {
             TemporalFactors::Empty => {}
+            TemporalFactors::Packed(f) => f.solve(nrhs, rhs),
             TemporalFactors::Thomas { m, blocks, facs, l_off } => {
                 let m = *m;
                 let nb = *blocks;
@@ -6134,6 +6166,7 @@ impl MpGrid {
             + self.h_cor.capacity() + self.h_total.capacity()) * 8;
         for v in &self.sigma_blocks { bytes += v.capacity() * 8; }
         for v in &self.gamma_blocks { bytes += v.capacity() * 8; }
+        if let TemporalFactors::Packed(f) = &self.temp_factors { bytes += f.mem_bytes(); }
         bytes += (self.sym.col_diag.capacity() + self.sym.col_row_ptr.capacity()
             + self.sym.row_idx.capacity() + self.sym.sn_rows.capacity() + self.sym.sn_upd.capacity()
             + self.sym.orig_u.capacity() + self.sym.orig_v.capacity() + self.sym.orig_edge_blk.capacity()
@@ -6744,6 +6777,7 @@ impl MpGrid {
     fn factor_and_solve_coupled<const INERTIA_MODE: u8>(
         &mut self,
         check_res: bool,
+        require_inertia: bool,
         t_sp_fac: &mut f64,
         t_schur_g: &mut f64,
         t_tmp_fac: &mut f64,
@@ -6782,6 +6816,18 @@ impl MpGrid {
         if let Some(t) = ts_a { *t_sp_fac += t.elapsed().as_secs_f64() * 1000.0; }
         if failed.load(Ordering::Acquire) { return None; }
 
+        let mut total_neg = 0usize;
+        let mut total_shifts = 0usize;
+        for ps in &self.periods {
+            total_neg += ps.pf.negative;
+            total_shifts += ps.pf.local_shifts;
+        }
+        // A rejected spatial inertia cannot be repaired by an SPD temporal
+        // Schur complement. Skip both Schur phases on a regularization retry.
+        if require_inertia && total_neg != 2 * nb * t_len {
+            self.temp_sqd_ok = false;
+            return Some((total_neg, total_shifts));
+        }
         let ts_g = if prof { Some(std::time::Instant::now()) } else { None };
         if has_tridiag || has_ewin {
             let sg_one = |tid: usize, t: usize| {
@@ -6797,13 +6843,6 @@ impl MpGrid {
             }
         }
         if let Some(t) = ts_g { *t_schur_g += t.elapsed().as_secs_f64() * 1000.0; }
-
-        let mut total_neg = 0usize;
-        let mut total_shifts = 0usize;
-        for ps in &self.periods {
-            total_neg += ps.pf.negative;
-            total_shifts += ps.pf.local_shifts;
-        }
 
         if !has_tridiag && !has_ewin {
             for ps in &mut self.periods {
@@ -6873,8 +6912,14 @@ impl MpGrid {
             }
 
             // 3. Factor block-tridiagonal SPD S
-            let (tfac, sqd_ok) = TemporalFactors::factor(mc, 0, &self.sigma_blocks, &self.gamma_blocks, self.n_threads)?;
-            self.temp_factors = tfac;
+            let sqd_ok = self.temp_factors.refactor_spd(
+                mc, &self.sigma_blocks, &self.gamma_blocks, self.n_threads, require_inertia, nw,
+            )?;
+            if !sqd_ok && require_inertia {
+                self.temp_sqd_ok = false;
+                if let Some(t) = ts_t { *t_tmp_fac += t.elapsed().as_secs_f64() * 1000.0; }
+                return Some((total_neg, total_shifts));
+            }
             sqd_all_ok &= sqd_ok;
 
             // 4a. Solve unbordered S dz0 = h_tilde
@@ -9028,28 +9073,29 @@ impl MpGrid {
             was_retry = false;
             let check_res = thermal_cap < THERMAL_HESS_CAP;
             let ts1 = if prof { Some(std::time::Instant::now()) } else { None };
+            let require_inertia = (RECOVERY || force_inertia) && !rec_polish;
             let fac_res = if inertia_active {
-                self.factor_and_solve_coupled::<1>(check_res, &mut t_sp_fac, &mut t_schur_g, &mut t_tmp_fac, prof)
+                self.factor_and_solve_coupled::<1>(check_res, require_inertia, &mut t_sp_fac, &mut t_schur_g, &mut t_tmp_fac, prof)
             } else {
-                self.factor_and_solve_coupled::<0>(check_res, &mut t_sp_fac, &mut t_schur_g, &mut t_tmp_fac, prof)
+                self.factor_and_solve_coupled::<0>(check_res, require_inertia, &mut t_sp_fac, &mut t_schur_g, &mut t_tmp_fac, prof)
             };
             let _ = ts1;
             let Some((total_neg, local_shifts)) = fac_res else {
                 if thermal_cap > 1e5 { thermal_cap = (thermal_cap * 0.1).max(1e5); was_retry = true; continue; }
                 return -(k as i32) - 1;
             };
+            if require_inertia && (total_neg != 2 * nb * t_len || !self.temp_sqd_ok) {
+                reg = if reg == damping { if last_reg == 0.0 { 1e-4 } else { last_reg * 2.0 } } else { reg * 10.0 };
+                if reg > 1e7 { return -(k as i32) - 1; }
+                was_retry = true;
+                continue;
+            }
             let all_fin = self.dz_cur.iter().all(|v| v.is_finite())
                 && self.dpsi_cur.iter().all(|v| v.is_finite())
                 && self.periods.iter().all(|ps| ps.dx_cur.iter().flatten().all(|v| v.is_finite()));
             if !all_fin {
                 if thermal_cap > 1e5 { thermal_cap = (thermal_cap * 0.1).max(1e5); was_retry = true; continue; }
                 return -(k as i32) - 1;
-            }
-            if (RECOVERY || force_inertia) && !rec_polish && (total_neg != 2 * nb * t_len || !self.temp_sqd_ok) {
-                reg = if reg == damping { if last_reg == 0.0 { 1e-4 } else { last_reg * 2.0 } } else { reg * 10.0 };
-                if reg > 1e7 { return -(k as i32) - 1; }
-                was_retry = true;
-                continue;
             }
             let ts2 = if prof { Some(std::time::Instant::now()) } else { None };
             let step_res = if RECOVERY && !rec_polish {
@@ -9074,9 +9120,11 @@ impl MpGrid {
                 return -(k as i32) - 1;
             }
             let large_step = max_dx > 50.0 * err.max(tol);
-            let reg_cap = if err < 1e-4 { 2e-5 } else if err < 1e-2 { 2e-4 } else { 1e-3 };
+            let large_reg = 1e-3;
+            let reg_cap = if err < 1e-4 { 2e-5 } else if err < 1e-2 { 2e-4 } else { large_reg };
             last_alpha = alpha;
             last_max_dx = max_dx;
+            let step_reg = reg;
             if RECOVERY || force_inertia {
                 if reg > damping { last_reg = reg; }
                 reg = (reg * 0.25).max(damping);
@@ -9089,6 +9137,13 @@ impl MpGrid {
                 reg = (reg * 0.5).max(damping);
             } else if alpha > 0.2 && !large_step && err <= prev_err {
                 reg = (reg * 0.5).max(damping);
+            }
+            // After a strongly regularized, shortened recovery step the
+            // quartering and step-size rules can compound to an 8x cut,
+            // immediately losing positive definiteness on the next solve.
+            // Decay at most twofold until the step is close to full length.
+            if RECOVERY && !rec_polish && reg > damping && step_reg >= large_reg && alpha < 0.7 {
+                reg = reg.max(0.5 * step_reg);
             }
             prev_err = err;
         }
@@ -10905,6 +10960,47 @@ mod tests {
     }
 
     #[test]
+    fn packed_thomas_reuses_workspace_and_recovers_from_indefinite_pivots() {
+        let m = 131;
+        let mut packed = TemporalFactors::Empty;
+        for (nb, threads) in [(5, 2), (4, 1), (6, 2)] {
+            let mut diag = vec![vec![0.0; m*m]; nb];
+            let mut sub = vec![vec![0.0; m*m]; nb-1];
+            for t in 0..nb {
+                for i in 0..m {
+                    diag[t][i*m+i] = 4.0 + (i+t) as f64 / m as f64;
+                    for j in 0..i {
+                        let v = ((i + j + t) as f64).cos() * 0.002;
+                        diag[t][i*m+j] = v;
+                        diag[t][j*m+i] = v;
+                    }
+                    if t > 0 {
+                        for j in 0..m { sub[t-1][i*m+j] = ((2*i+j+t) as f64).sin() * 0.003; }
+                    }
+                }
+            }
+            assert_eq!(packed.refactor_spd(m, &diag, &sub, threads, true, 0), Some(true));
+            let (reference, _) = TemporalFactors::factor_thomas(m, 0, &diag, &sub).unwrap();
+            let mut x: Vec<_> = (0..nb*m*2).map(|i| (i as f64).cos()).collect();
+            let mut expected = x.clone();
+            packed.solve_mat(2, &mut x, threads);
+            reference.solve_mat(2, &mut expected, 1);
+            assert!(x.iter().zip(&expected).all(|(a,b)| (a-b).abs() < 1e-12));
+            diag[nb/2][0] = -1.;
+            assert_eq!(packed.refactor_spd(m, &diag, &sub, threads, true, 0), Some(false));
+            if nb == 6 {
+                assert_eq!(packed.refactor_spd(m, &diag, &sub, threads, false, 0), Some(false));
+                let (reference, _) = TemporalFactors::factor_thomas(m, 0, &diag, &sub).unwrap();
+                let mut x = vec![1.; nb*m];
+                let mut expected = x.clone();
+                packed.solve(&mut x, threads);
+                reference.solve(&mut expected, 1);
+                assert!(x.iter().zip(&expected).all(|(a,b)| (a-b).abs() < 1e-12));
+            }
+        }
+    }
+
+    #[test]
     fn test_bordered_energy_windows_linear_parity_exact() {
         use native_grid_core::BranchAdmittance;
 
@@ -10974,7 +11070,7 @@ mod tests {
             model.path_target = 0.04;
             let _ = model.assemble_all(&load, &bus, &gen, &bess_st, &nu_ramp, 1e-5, THERMAL_HESS_CAP, 0.0);
             let mut a = 0.0; let mut b = 0.0; let mut c = 0.0;
-            model.factor_and_solve_coupled::<0>(true, &mut a, &mut b, &mut c, false).unwrap();
+            model.factor_and_solve_coupled::<0>(true, false, &mut a, &mut b, &mut c, false).unwrap();
 
             // Build exact dense monolithic KKT system over [y_0..y_{T-1}, z_0..z_{M-1}, psi_0..psi_{nw-1}]
             let m_iface = t_len - 1;

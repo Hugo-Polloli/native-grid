@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "native-grid"
-version = "1.0.0"
+version = "1.0.1"
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 description = "Power-grid optimization in Rust with AC-OPF, N-1 screening, coupled SCOPF, storage, switching sensitivities and optional AC power flow"

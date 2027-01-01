@@ -35,7 +35,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "native-grid-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "native-hsl",
  "rayon",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "native-grid-ffi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "native-grid-core",
  "native-grid-mp",
@@ -54,14 +54,14 @@ dependencies = [
 
 [[package]]
 name = "native-grid-mp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "native-grid-core",
 ]
 
 [[package]]
 name = "native-grid-ots"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "native-grid-core",
  "native-grid-scopf",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "native-grid-pf"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "native-grid-core",
  "native-hsl",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "native-grid-scopf"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "native-grid-core",
  "native-hsl",
@@ -87,8 +87,8 @@ dependencies = [
 
 [[package]]
 name = "native-hsl"
-version = "1.1.0"
-source = "git+https://github.com/Hugo-Polloli/native-hsl.git?tag=v1.1.0#1a3ccdaa05565f1035a313133f4ad8eb6b0eb2ec"
+version = "1.1.1"
+source = "git+https://github.com/Hugo-Polloli/native-hsl.git?tag=v1.1.1#e77e73920d880f7afcedce1cf66be3b243ecde12"
 
 [[package]]
 name = "native-lu"

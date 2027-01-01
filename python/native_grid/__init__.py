@@ -3,7 +3,7 @@
 
 """Unified `native-grid` Python package (ctypes FFI over `native_grid.dll`)."""
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 from .api import (
     C3_CONTROL_PHASE,

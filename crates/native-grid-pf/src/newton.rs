@@ -1023,7 +1023,7 @@ impl Network {
         let base_factors = if exact_only {
             None
         } else {
-            BaseFactors::new(self, bus, base, opts)
+            BaseFactors::new(self, bus, base, opts, cuts.len())
         };
         // Neighboring branches often include whole runs of islands. Give
         // each worker the next cut when it finishes its current solve.

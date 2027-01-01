@@ -116,4 +116,4 @@ The default workspace builds standalone with zero external solver dependencies. 
 
 Convergence and KKT checks verify a numerical stationary point of the modeled static AC network; they do not certify global optimality, transient stability, protection settings, or full N-1 operational security.
 
-Source-available under [PolyForm Noncommercial 1.0.0](LICENSE). Contact Hugo Polloli for commercial licensing.
+Source-available under [PolyForm Noncommercial 1.0.0](LICENSE).
